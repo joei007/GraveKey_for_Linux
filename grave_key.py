@@ -13,6 +13,7 @@ import glob
 import os
 import re
 import shutil
+import subprocess
 import sys
 from pathlib import Path
 
@@ -274,18 +275,71 @@ def run_system(uninstall):
     if os.geteuid() != 0:
         if not shutil.which("sudo"):
             fail("sudo is required for the X11 system-wide installation.")
-        command = ["sudo", "--", sys.executable, os.path.abspath(__file__), "--x11"]
+        command = ["sudo", "--", sys.executable, os.path.abspath(__file__),
+                   "--x11", "--files-only"]
         if uninstall:
             command.append("--uninstall")
         sys.stdout.flush()
-        os.execvp("sudo", command)
+        # Keep this process: the logout prompt needs the user's session, not root's.
+        status = subprocess.call(command)
+        if status:
+            sys.exit(status)
+        return
     uninstall_system() if uninstall else install_system()
+
+
+def logout_commands():
+    """Return the logout commands to try, or an empty list outside a desktop session."""
+    # As root (run via sudo) the desktop session is not reachable.
+    if os.geteuid() == 0 or os.environ.get("XDG_SESSION_TYPE") not in ("x11", "wayland"):
+        return []
+    desktop = os.environ.get("XDG_CURRENT_DESKTOP", "").lower()
+    by_desktop = (
+        ("cinnamon", [["cinnamon-session-quit", "--logout", "--no-prompt"]]),
+        ("gnome", [["gnome-session-quit", "--logout", "--no-prompt"]]),
+        ("mate", [["mate-session-save", "--logout"]]),
+        ("xfce", [["xfce4-session-logout", "--logout"]]),
+        ("lxqt", [["lxqt-leave", "--logout"]]),
+        ("kde", [["dbus-send", "--session", "--print-reply", "--dest=org.kde.Shutdown",
+                  "/Shutdown", "org.kde.Shutdown.logout"]]),
+    )
+    commands = []
+    for name, entries in by_desktop:
+        if name in desktop:
+            commands = list(entries)
+            break
+    # Last resort: end the session through systemd.
+    session = os.environ.get("XDG_SESSION_ID")
+    if session:
+        commands.append(["loginctl", "terminate-session", session])
+    return commands
+
+
+def offer_logout():
+    """Tell the user a new login is needed and log out if they agree."""
+    print("\nYou need to log out and log in again before using the grave key.")
+    commands = logout_commands()
+    if not commands:
+        print("Please log out manually.")
+        return
+    try:
+        answer = input("Save your work first. Log out now? [y/N]: ").strip().lower()
+    except (EOFError, KeyboardInterrupt):
+        answer = ""
+        print()
+    if answer not in ("y", "yes"):
+        print("Log out later to apply the change.")
+        return
+    for command in commands:
+        if shutil.which(command[0]) and subprocess.call(
+                command, stdout=subprocess.DEVNULL) == 0:
+            return
+    print("Could not log out automatically. Please log out manually.")
 
 
 def uninstall_all():
     """Remove whichever installations are present."""
     found = False
-    # Per-user files first: run_system() may replace this process with sudo.
     if os.geteuid() != 0 and any(
             path.exists() and MARKER in read(path) for path in user_files()):
         found = True
@@ -307,6 +361,8 @@ def main():
     group.add_argument("--wayland", action="store_true", help="install for the current user")
     group.add_argument("--x11", action="store_true", help="install system-wide (uses sudo)")
     parser.add_argument("--uninstall", action="store_true", help="remove the option")
+    # Internal: used by the sudo child process, which only changes the files.
+    parser.add_argument("--files-only", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args(sys.argv[1:] or choose_from_menu())
 
     mode = "wayland" if args.wayland else "x11" if args.x11 else None
@@ -325,13 +381,16 @@ def main():
     else:
         uninstall_all()
 
+    if args.files_only:
+        return
     if args.uninstall:
         print("\nRemoved. Turn off the option in your keyboard settings, then log out and in.")
         return
-    print("\nInstalled. Log out and back in, then enable the option '%s'." % OPTION)
+    print("\nInstalled. After logging in again, enable the option '%s'." % OPTION)
     print("Keyboard settings > layout options > Switching to another layout > %s" % DESCRIPTION)
     if mode == "x11":
         print("To try it now (current session only):  setxkbmap -option %s" % OPTION)
+    offer_logout()
 
 
 if __name__ == "__main__":
